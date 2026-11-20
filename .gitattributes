@@ -1,0 +1,2 @@
+*.sh text eol=lf
+/fn-codex-ui/cmd/* text eol=lf

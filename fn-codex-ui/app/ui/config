@@ -1,0 +1,17 @@
+{
+  ".url": {
+    "fn-codex-ui.main": {
+      "title": "Codex Workbench",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/fn-codex-ui",
+      "gatewaySocket": "app.sock",
+      "url": "/app/fn-codex-ui/",
+      "allUsers": false,
+      "control": {
+        "accessPerm": "readonly"
+      }
+    }
+  }
+}

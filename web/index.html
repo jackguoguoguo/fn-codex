@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Codex Workbench</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside id="sidebar">
+      <div class="brand">
+        <span class="mark" aria-hidden="true">›<b>_</b></span>
+        <div><strong>Codex</strong><span>Workbench</span></div>
+      </div>
+      <button id="new" class="new-thread"><span aria-hidden="true">＋</span> 新建会话</button>
+      <label class="search">
+        <span aria-hidden="true">⌕</span>
+        <input id="search" type="search" placeholder="搜索会话" aria-label="搜索会话" autocomplete="off">
+      </label>
+      <div class="sidebar-heading"><span>项目与会话</span><button id="addProject" class="icon" title="选择项目目录" aria-label="选择项目目录">＋</button></div>
+      <nav id="threads" aria-label="项目与会话"></nav>
+      <button id="more" class="quiet hidden">加载更多会话</button>
+      <div class="sidebar-footer">
+        <button id="settings" class="settings"><span aria-hidden="true">⚙</span> 设置</button>
+        <span id="version" class="version"></span>
+      </div>
+    </aside>
+
+    <main>
+      <header class="topbar">
+        <button id="toggleSidebar" class="icon mobile-only" aria-label="切换侧栏">☰</button>
+        <button id="workspace" class="workspace" title="选择项目目录"><span class="folder" aria-hidden="true"></span><span id="workspaceName">默认工作目录</span><span class="chevron" aria-hidden="true">⌄</span></button>
+        <div class="top-actions">
+          <button id="archive" class="quiet hidden">归档会话</button>
+          <button id="account" class="account"><span class="status-dot"></span><span id="accountLabel">连接中</span></button>
+        </div>
+      </header>
+      <div id="scroll" class="scroll">
+        <section id="welcome" class="welcome">
+          <div class="hero-mark" aria-hidden="true"><span>›</span><span>_</span></div>
+          <h1>今天要构建什么？</h1>
+          <p>选择一个项目，让 Codex 阅读代码、排查问题或实现改动。</p>
+          <div class="suggestions">
+            <button data-prompt="帮我梳理这个项目的目录结构和启动流程。"><span class="suggestion-icon" aria-hidden="true">⌘</span><span><strong>了解项目</strong><small>梳理结构与启动流程</small></span><span class="arrow" aria-hidden="true">↗</span></button>
+            <button data-prompt="检查当前 Git 改动，指出需要关注的问题，先不要修改文件。"><span class="suggestion-icon" aria-hidden="true">≋</span><span><strong>审查改动</strong><small>查看当前 Git 差异</small></span><span class="arrow" aria-hidden="true">↗</span></button>
+          </div>
+        </section>
+        <section id="conversation" class="conversation hidden" aria-label="会话记录"></section>
+      </div>
+      <div class="bottom">
+        <div id="approval" class="approval hidden"></div>
+        <div id="notice" class="notice hidden" role="status"></div>
+        <form id="composer" class="composer">
+          <label class="sr-only" for="prompt">任务内容</label>
+          <textarea id="prompt" rows="3" placeholder="描述你想让 Codex 完成的任务…"></textarea>
+          <div class="composer-bar">
+            <label class="model"><span class="sr-only">模型</span><select id="model"><option value="">默认模型</option></select></label>
+            <button id="stop" class="stop hidden" type="button">停止</button>
+            <button id="send" class="send" title="发送" aria-label="发送" disabled>↑</button>
+          </div>
+        </form>
+        <p class="hint"><span class="status-dot" aria-hidden="true"></span><span id="runtimeLabel">正在连接 Codex CLI</span><span class="keyboard">Enter 发送 · Shift + Enter 换行</span></p>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="projectDialog">
+    <form id="projectForm">
+      <div class="dialog-header"><h2>选择项目目录</h2><button type="button" class="icon" data-close aria-label="关闭">×</button></div>
+      <p class="muted">在飞牛应用设置中授权目录后，输入它在 NAS 上的绝对路径。</p>
+      <label for="path">项目路径</label>
+      <input id="path" placeholder="/vol1/项目目录" list="roots" autocomplete="off">
+      <datalist id="roots"></datalist>
+      <p id="pathError" class="dialog-error" role="status"></p>
+      <div class="dialog-actions"><button type="button" class="secondary" id="defaultProject">使用默认目录</button><button class="primary" type="submit">打开目录</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="settingsDialog">
+    <div class="dialog-header"><h2>设置</h2><button class="icon" data-close aria-label="关闭">×</button></div>
+    <section class="setting-section">
+      <h3>ChatGPT 账号</h3>
+      <p id="accountInfo" class="muted"></p>
+      <div id="loginDetails" class="login-details hidden">
+        <p>在浏览器打开官方授权页面，然后输入以下设备码。</p>
+        <code id="loginCode"></code>
+        <a id="loginLink" class="primary" target="_blank" rel="noreferrer noopener">打开授权页面 ↗</a>
+      </div>
+      <div class="setting-actions"><button id="login" class="primary">使用 ChatGPT 登录</button><button id="cancelLogin" class="secondary hidden">取消授权</button><button id="logout" class="secondary hidden">退出登录</button></div>
+    </section>
+    <section class="setting-section">
+      <h3>Codex CLI</h3>
+      <p id="runtimeInfo" class="muted"></p>
+      <p id="runtimeError" class="dialog-error" role="status"></p>
+      <div class="setting-actions"><button id="check" class="secondary">检查更新</button><button id="install" class="primary hidden">安装更新</button><button id="retry" class="primary hidden">重试</button><button id="rollback" class="secondary hidden">回退</button></div>
+    </section>
+    <p id="settingsError" class="dialog-error" role="status"></p>
+  </dialog>
+</body>
+</html>

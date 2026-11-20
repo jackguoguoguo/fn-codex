@@ -1,0 +1,4 @@
+/.build/
+/dist/
+/fn-codex-ui/app/server/*
+*.fpk

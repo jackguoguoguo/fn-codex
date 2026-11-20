@@ -1,0 +1,13 @@
+appname               = fn-codex-ui
+version               = 0.1.0
+display_name          = Codex Workbench
+desc                  = 在飞牛 OS 上使用官方 Codex CLI 管理项目和编码会话。
+platform              = x86
+source                = thirdparty
+maintainer            = fn-codex-ui
+distributor           = fn-codex-ui
+desktop_uidir         = ui
+desktop_applaunchname = fn-codex-ui.main
+ctl_stop              = true
+checkport             = false
+disable_authorization_path = false
