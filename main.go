@@ -24,7 +24,7 @@ import (
 
 const prefix = "/app/fn-codex-ui"
 
-//go:embed web/*
+//go:embed web/* LICENSE NOTICE
 var assets embed.FS
 
 type app struct {
@@ -80,6 +80,10 @@ func main() {
 		http.Redirect(w, r, prefix+"/", http.StatusTemporaryRedirect)
 	})
 	mux.HandleFunc("POST "+prefix+"/api", a.api)
+	mux.HandleFunc("GET "+prefix+"/download", a.downloadProjectFile)
+	licenseFiles := http.StripPrefix(prefix, http.FileServerFS(assets))
+	mux.Handle("GET "+prefix+"/LICENSE", licenseFiles)
+	mux.Handle("GET "+prefix+"/NOTICE", licenseFiles)
 	mux.Handle("GET "+prefix+"/", http.StripPrefix(prefix, http.FileServerFS(payload)))
 	server := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if a.local && r.Host != "127.0.0.1:"+*dev && r.Host != "localhost:"+*dev {
@@ -232,21 +236,39 @@ func (a *app) workdir(path string) (string, error) {
 		if err != nil || !filepath.IsLocal(rel) {
 			continue
 		}
-		if dir, err := os.Open(path); err == nil {
-			info, err := dir.Stat()
+		if dir, err := os.OpenRoot(path); err == nil {
 			dir.Close()
-			if err == nil && info.IsDir() {
-				return path, nil
-			}
+			return path, nil
 		}
 	}
 	return "", errors.New("请选择飞牛应用设置中已授权的目录")
 }
 
+func (a *app) browseDirectories(path string) (any, error) {
+	dir, err := a.workdir(path)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := a.directoryEntries(dir)
+	if err != nil {
+		return nil, err
+	}
+	directories := make([]object, 0)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			directories = append(directories, object{"name": entry.Name(), "path": filepath.Join(dir, entry.Name())})
+		}
+	}
+	return object{"path": dir, "parent": a.authorizedParent(dir), "directories": directories}, nil
+}
+
 type apiRequest struct {
 	Action, ThreadID, CWD, Prompt, Model, Cursor, Decision, LoginID string
+	Effort, Mode, Argument, ServiceTier, TurnID                     string
 	Seq, Epoch                                                      uint64
 	ID                                                              json.RawMessage
+	ApprovalsReviewer                                               string
+	Path                                                            string
 }
 
 func (a *app) api(w http.ResponseWriter, r *http.Request) {
@@ -262,9 +284,19 @@ func (a *app) api(w http.ResponseWriter, r *http.Request) {
 	}
 	var result any
 	var err error
-	if input.Action == "check" {
+	switch input.Action {
+	case "check":
 		result, err = a.checkVersion()
-	} else {
+	case "usage":
+		a.mu.Lock()
+		c := a.live()
+		a.mu.Unlock()
+		if c == nil {
+			err = errors.New("CLI 尚未就绪")
+		} else {
+			result, err = c.call(r.Context(), "account/rateLimits/read", object{})
+		}
+	default:
 		a.mu.Lock()
 		result, err = a.dispatch(r.Context(), input)
 		a.mu.Unlock()
@@ -279,6 +311,9 @@ func (a *app) api(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) dispatch(ctx context.Context, p apiRequest) (any, error) {
+	if p.ApprovalsReviewer != "" && p.ApprovalsReviewer != "user" && p.ApprovalsReviewer != "auto_review" {
+		return nil, errors.New("无效的审批方式")
+	}
 	c := a.live()
 	switch p.Action {
 	case "state":
@@ -300,6 +335,12 @@ func (a *app) dispatch(ctx context.Context, p apiRequest) (any, error) {
 		return nil, a.changeRuntime(p.Action)
 	case "workspace":
 		return a.workdir(p.CWD)
+	case "browseDirectories":
+		return a.browseDirectories(p.CWD)
+	case "browseFiles":
+		return a.browseFiles(p.Path)
+	case "diff":
+		return a.workingDiff(ctx, p.CWD)
 	}
 	if c == nil {
 		return nil, errors.New("CLI 尚未就绪")
@@ -329,8 +370,7 @@ func (a *app) dispatch(ctx context.Context, p apiRequest) (any, error) {
 		}
 		return c.call(ctx, "thread/list", params)
 	case "read":
-		thread["includeTurns"] = true
-		return c.call(ctx, "thread/read", thread)
+		return a.readThread(ctx, c, p.ThreadID)
 	case "archive":
 		if c.activeTurn(p.ThreadID) != "" {
 			return nil, errors.New("请先停止当前任务")
@@ -350,9 +390,50 @@ func (a *app) dispatch(ctx context.Context, p apiRequest) (any, error) {
 		return nil, c.approve(p.ID, p.Decision)
 	case "send":
 		return a.send(c, p)
+	case "approvePlan":
+		return a.approvePlan(c, p)
+	case "undo":
+		return a.undoTurn(ctx, c, p)
+	case "rename", "compact", "fork", "delete", "review", "steer", "goal", "mcp", "skills", "plugins", "apps", "hooks", "experimental":
+		return a.slashCommand(ctx, c, p)
 	default:
 		return nil, errors.New("未知操作")
 	}
+}
+
+func (a *app) approvePlan(c *codex, p apiRequest) (any, error) {
+	if p.ThreadID == "" || p.TurnID == "" || c.activeTurn(p.ThreadID) != "" {
+		return nil, errors.New("当前没有可批准的方案")
+	}
+	raw, err := c.call(a.ctx, "thread/read", object{"threadId": p.ThreadID, "includeTurns": true})
+	if err != nil {
+		return nil, err
+	}
+	var history struct {
+		Thread struct {
+			Turns []struct {
+				ID, Status string
+				Items      []struct{ Type, Text string }
+			}
+		}
+	}
+	if err := json.Unmarshal(raw, &history); err != nil {
+		return nil, err
+	}
+	turns := history.Thread.Turns
+	if len(turns) > 0 {
+		latest := turns[len(turns)-1]
+		if latest.ID == p.TurnID && latest.Status == "completed" {
+			for _, item := range latest.Items {
+				if item.Type == "plan" && strings.TrimSpace(item.Text) != "" {
+					p.Prompt = "我批准了上一轮拟定的方案。请按该方案开始执行。"
+					p.Mode = "default"
+					return a.send(c, p)
+				}
+			}
+		}
+	}
+	return nil, errors.New("方案已变更或已执行，请刷新会话后确认")
 }
 
 func (a *app) send(c *codex, p apiRequest) (any, error) {
@@ -365,52 +446,32 @@ func (a *app) send(c *codex, p apiRequest) (any, error) {
 	if c.activeTurn(p.ThreadID) != "" {
 		return nil, errors.New("此会话正在运行任务")
 	}
-	cwd := p.CWD
-	if p.ThreadID != "" {
-		cwd = a.threadCWD[p.ThreadID]
-		if cwd == "" {
-			data, err := c.call(a.ctx, "thread/read", object{"threadId": p.ThreadID, "includeTurns": false})
-			if err != nil {
-				return nil, err
-			}
-			var info struct{ Thread struct{ CWD string } }
-			if err := json.Unmarshal(data, &info); err != nil || info.Thread.CWD == "" {
-				return nil, errors.New("无法读取会话的项目目录")
-			}
-			cwd = info.Thread.CWD
-		}
+	if p.Mode != "" && (p.Model == "" || (p.Mode != "plan" && p.Mode != "default")) {
+		return nil, errors.New("无效的协作模式或模型")
 	}
-	cwd, err := a.workdir(cwd)
+	threadID, cwd, err := a.prepareThread(c, p)
 	if err != nil {
 		return nil, err
 	}
-	opts := object{"cwd": cwd, "sandbox": "workspace-write", "approvalPolicy": "on-request"}
-	if p.Model != "" {
-		opts["model"] = p.Model
-	}
-	if p.ThreadID == "" {
-		data, err := c.call(a.ctx, "thread/start", opts)
-		if err != nil {
-			return nil, err
-		}
-		var info struct{ Thread struct{ ID string } }
-		if err := json.Unmarshal(data, &info); err != nil || info.Thread.ID == "" {
-			return nil, errors.New("CLI 未返回会话编号")
-		}
-		p.ThreadID = info.Thread.ID
-		a.threadCWD[p.ThreadID] = cwd
-	} else if a.threadCWD[p.ThreadID] == "" {
-		opts["threadId"] = p.ThreadID
-		opts["excludeTurns"] = true
-		if _, err := c.call(a.ctx, "thread/resume", opts); err != nil {
-			return nil, err
-		}
-		a.threadCWD[p.ThreadID] = cwd
-	}
+	p.ThreadID = threadID
 	params := object{"threadId": p.ThreadID, "cwd": cwd,
 		"input": []object{{"type": "text", "text": p.Prompt, "text_elements": []any{}}}}
 	if p.Model != "" {
 		params["model"] = p.Model
+	}
+	if p.Effort != "" {
+		params["effort"] = p.Effort
+	}
+	if p.ServiceTier != "" {
+		params["serviceTier"] = p.ServiceTier
+	}
+	if p.ApprovalsReviewer != "" {
+		params["approvalsReviewer"] = p.ApprovalsReviewer
+	}
+	if p.Mode != "" {
+		params["collaborationMode"] = object{"mode": p.Mode, "settings": object{
+			"model": p.Model, "reasoning_effort": params["effort"], "developer_instructions": nil,
+		}}
 	}
 	turn, err := c.call(a.ctx, "turn/start", params)
 	if err != nil {
@@ -418,4 +479,53 @@ func (a *app) send(c *codex, p apiRequest) (any, error) {
 	}
 	c.observeTurn(p.ThreadID, turn)
 	return object{"threadId": p.ThreadID, "turn": turn}, nil
+}
+
+func (a *app) prepareThread(c *codex, p apiRequest) (string, string, error) {
+	cwd := p.CWD
+	if p.ThreadID != "" {
+		cwd = a.threadCWD[p.ThreadID]
+		if cwd == "" {
+			data, err := c.call(a.ctx, "thread/read", object{"threadId": p.ThreadID, "includeTurns": false})
+			if err != nil {
+				return "", "", err
+			}
+			var info struct{ Thread struct{ CWD string } }
+			if err := json.Unmarshal(data, &info); err != nil || info.Thread.CWD == "" {
+				return "", "", errors.New("无法读取会话的项目目录")
+			}
+			cwd = info.Thread.CWD
+		}
+	}
+	cwd, err := a.workdir(cwd)
+	if err != nil {
+		return "", "", err
+	}
+	opts := object{"cwd": cwd, "sandbox": "workspace-write", "approvalPolicy": "on-request"}
+	if p.ApprovalsReviewer != "" {
+		opts["approvalsReviewer"] = p.ApprovalsReviewer
+	}
+	if p.Model != "" {
+		opts["model"] = p.Model
+	}
+	if p.ThreadID == "" {
+		data, err := c.call(a.ctx, "thread/start", opts)
+		if err != nil {
+			return "", "", err
+		}
+		var info struct{ Thread struct{ ID string } }
+		if err := json.Unmarshal(data, &info); err != nil || info.Thread.ID == "" {
+			return "", "", errors.New("CLI 未返回会话编号")
+		}
+		p.ThreadID = info.Thread.ID
+		a.threadCWD[p.ThreadID] = cwd
+	} else if a.threadCWD[p.ThreadID] == "" {
+		opts["threadId"] = p.ThreadID
+		opts["excludeTurns"] = true
+		if _, err := c.call(a.ctx, "thread/resume", opts); err != nil {
+			return "", "", err
+		}
+		a.threadCWD[p.ThreadID] = cwd
+	}
+	return p.ThreadID, cwd, nil
 }

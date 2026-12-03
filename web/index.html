@@ -6,6 +6,9 @@
   <meta name="color-scheme" content="dark">
   <title>Codex Workbench</title>
   <link rel="stylesheet" href="style.css">
+  <script src="vendor/markdown-it.min.js" defer></script>
+  <script src="vendor/highlight.min.js" defer></script>
+  <script src="markdown.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -34,7 +37,9 @@
         <button id="toggleSidebar" class="icon mobile-only" aria-label="切换侧栏">☰</button>
         <button id="workspace" class="workspace" title="选择项目目录"><span class="folder" aria-hidden="true"></span><span id="workspaceName">默认工作目录</span><span class="chevron" aria-hidden="true">⌄</span></button>
         <div class="top-actions">
+          <button id="undo" class="quiet hidden" type="button">撤回上一轮</button>
           <button id="archive" class="quiet hidden">归档会话</button>
+          <button id="deleteThread" class="quiet danger hidden" type="button">删除会话</button>
           <button id="account" class="account"><span class="status-dot"></span><span id="accountLabel">连接中</span></button>
         </div>
       </header>
@@ -44,38 +49,77 @@
           <h1>今天要构建什么？</h1>
           <p>选择一个项目，让 Codex 阅读代码、排查问题或实现改动。</p>
           <div class="suggestions">
-            <button data-prompt="帮我梳理这个项目的目录结构和启动流程。"><span class="suggestion-icon" aria-hidden="true">⌘</span><span><strong>了解项目</strong><small>梳理结构与启动流程</small></span><span class="arrow" aria-hidden="true">↗</span></button>
-            <button data-prompt="检查当前 Git 改动，指出需要关注的问题，先不要修改文件。"><span class="suggestion-icon" aria-hidden="true">≋</span><span><strong>审查改动</strong><small>查看当前 Git 差异</small></span><span class="arrow" aria-hidden="true">↗</span></button>
+            <button data-shortcut="1" aria-keyshortcuts="Alt+1" data-prompt="帮我梳理这个项目的目录结构和启动流程。"><span class="suggestion-icon" aria-hidden="true">⌘</span><span><strong>了解项目</strong><small>梳理结构与启动流程</small></span><kbd title="Alt+1 直接发送">Alt+1</kbd></button>
+            <button id="reviewSuggestion" data-shortcut="2" aria-keyshortcuts="Alt+2" data-prompt="检查当前 Git 改动，指出需要关注的问题，先不要修改文件。"><span class="suggestion-icon" aria-hidden="true">≋</span><span><strong>审查改动</strong><small>查看当前 Git 差异</small></span><kbd title="Alt+2 直接发送">Alt+2</kbd></button>
           </div>
         </section>
         <section id="conversation" class="conversation hidden" aria-label="会话记录"></section>
       </div>
       <div class="bottom">
         <div id="approval" class="approval hidden"></div>
+        <div id="planApproval" class="approval plan-approval hidden">
+          <span>方案已拟定，等待批准</span>
+          <button type="button" id="approvePlan" class="primary">批准方案并执行</button>
+        </div>
         <div id="notice" class="notice hidden" role="status"></div>
         <form id="composer" class="composer">
           <label class="sr-only" for="prompt">任务内容</label>
-          <textarea id="prompt" rows="3" placeholder="描述你想让 Codex 完成的任务…"></textarea>
+          <textarea id="prompt" rows="3" placeholder="描述任务，或输入 / 查看命令…"></textarea>
+          <div id="commands" class="commands hidden" role="group" aria-label="斜杠命令"></div>
           <div class="composer-bar">
-            <label class="model"><span class="sr-only">模型</span><select id="model"><option value="">默认模型</option></select></label>
+            <div class="model-controls">
+              <label><span class="sr-only">模型</span><select id="model"><option value="">默认模型</option></select></label>
+              <label><span class="sr-only">推理强度</span><select id="effort" disabled><option value="">继承强度</option></select></label>
+            </div>
+            <button id="planMode" class="secondary" type="button" aria-pressed="false" title="切换计划模式">计划模式</button>
+            <label class="approval-mode"><span class="sr-only">审批方式</span><select id="approvalsReviewer">
+              <option value="user">请求批准</option>
+              <option value="auto_review">帮我批准</option>
+            </select></label>
             <button id="stop" class="stop hidden" type="button">停止</button>
-            <button id="send" class="send" title="发送" aria-label="发送" disabled>↑</button>
+            <button id="send" class="send" title="发送" aria-label="发送" disabled><span id="sendLabel">↑</span></button>
           </div>
         </form>
-        <p class="hint"><span class="status-dot" aria-hidden="true"></span><span id="runtimeLabel">正在连接 Codex CLI</span><span class="keyboard">Enter 发送 · Shift + Enter 换行</span></p>
+        <div id="usageBar" class="usage-bar hidden">
+          <span id="contextMeter" class="usage-item hidden"><span id="contextLabel"></span><meter id="contextValue" min="0" max="100" aria-label="上下文已用比例"></meter></span>
+          <button id="quotaButton" class="usage-item quota-button hidden" type="button" title="查看额度详情"></button>
+        </div>
+        <p class="hint"><span class="status-dot" aria-hidden="true"></span><span id="runtimeLabel">正在连接 Codex CLI</span><span id="outputRate" class="output-rate hidden"></span><span id="composerKeys" class="keyboard">Enter 发送 · Shift + Enter 换行</span></p>
       </div>
     </main>
   </div>
 
+  <dialog id="commandResult" aria-labelledby="commandResultTitle">
+    <div class="dialog-header"><h2 id="commandResultTitle"></h2><button type="button" class="icon" data-close aria-label="关闭">×</button></div>
+    <pre id="commandResultBody"></pre>
+    <button id="copyCommandResult" class="secondary hidden" type="button">复制撤回的提示</button>
+  </dialog>
+
+  <dialog id="fileBrowser" aria-labelledby="fileBrowserHeading">
+    <div class="dialog-header"><h2 id="fileBrowserHeading">所在文件夹</h2><button type="button" class="icon" data-close aria-label="关闭">×</button></div>
+    <div class="directory-navigation">
+      <button id="fileBrowserParent" type="button" class="secondary" disabled>上一级</button>
+      <span id="fileBrowserPath" class="muted" role="status"></span>
+    </div>
+    <ul id="fileBrowserList" class="directory-list file-browser-list" aria-label="文件夹内容"></ul>
+    <p id="fileBrowserError" class="dialog-error" role="status"></p>
+  </dialog>
+
   <dialog id="projectDialog">
     <form id="projectForm">
       <div class="dialog-header"><h2>选择项目目录</h2><button type="button" class="icon" data-close aria-label="关闭">×</button></div>
-      <p class="muted">在飞牛应用设置中授权目录后，输入它在 NAS 上的绝对路径。</p>
+      <p class="muted">浏览已授权的 NAS 目录，或手动输入项目的绝对路径。</p>
+      <div class="directory-navigation">
+        <button id="directoryRoots" type="button" class="secondary">授权目录</button>
+        <button id="directoryParent" type="button" class="secondary" disabled>上一级</button>
+        <span id="directoryLocation" class="muted" role="status"></span>
+      </div>
+      <ul id="directoryList" class="directory-list" aria-label="可浏览目录"></ul>
       <label for="path">项目路径</label>
       <input id="path" placeholder="/vol1/项目目录" list="roots" autocomplete="off">
       <datalist id="roots"></datalist>
       <p id="pathError" class="dialog-error" role="status"></p>
-      <div class="dialog-actions"><button type="button" class="secondary" id="defaultProject">使用默认目录</button><button class="primary" type="submit">打开目录</button></div>
+      <div class="dialog-actions"><button type="button" class="secondary" id="defaultProject">使用默认目录</button><button id="openProject" class="primary" type="submit">打开目录</button></div>
     </form>
   </dialog>
 
@@ -97,6 +141,7 @@
       <p id="runtimeError" class="dialog-error" role="status"></p>
       <div class="setting-actions"><button id="check" class="secondary">检查更新</button><button id="install" class="primary hidden">安装更新</button><button id="retry" class="primary hidden">重试</button><button id="rollback" class="secondary hidden">回退</button></div>
     </section>
+    <p class="muted"><a href="LICENSE" target="_blank" rel="noopener">项目许可证</a> · <a href="NOTICE" target="_blank" rel="noopener">来源声明</a></p>
     <p id="settingsError" class="dialog-error" role="status"></p>
   </dialog>
 </body>

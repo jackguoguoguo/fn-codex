@@ -30,6 +30,16 @@ type event struct {
 	rpcMessage
 }
 
+type turnOutput struct {
+	id       string
+	started  time.Time
+	measured time.Time
+	baseline int64
+	tokens   int64
+	context  int64
+	window   int64
+}
+
 type codex struct {
 	input        io.WriteCloser
 	write        sync.Mutex
@@ -40,6 +50,7 @@ type codex struct {
 	asks         map[string]rpcMessage
 	turns        map[string]string
 	completed    map[string]string
+	output       map[string]turnOutput
 	log          []event
 	done         chan struct{}
 	stop         context.CancelFunc
@@ -75,6 +86,7 @@ func startCodex(ctx context.Context, binary, home, cwd string) (*codex, error) {
 	c := &codex{
 		input: in, done: make(chan struct{}), stop: stop, wait: make(map[string]chan rpcMessage),
 		asks: make(map[string]rpcMessage), turns: make(map[string]string), completed: make(map[string]string),
+		output: make(map[string]turnOutput),
 	}
 	go func() {
 		defer close(c.done)
@@ -93,7 +105,8 @@ func startCodex(ctx context.Context, binary, home, cwd string) (*codex, error) {
 		_ = cmd.Wait()
 	}()
 	_, err = c.call(ctx, "initialize", object{
-		"clientInfo": object{"name": "fn_codex_ui", "title": "Codex Workbench", "version": "0.1.0"},
+		"clientInfo":   object{"name": "fn_codex_ui", "title": "Codex Workbench", "version": "0.1.8"},
+		"capabilities": object{"experimentalApi": true}, // Required for collaborationMode by some CLI versions.
 	})
 	if err == nil {
 		err = c.send(object{"method": "initialized"})
@@ -204,14 +217,29 @@ func (c *codex) receive(msg rpcMessage) {
 		switch msg.Method {
 		case "turn/started":
 			c.turns[p.ThreadID] = p.Turn.ID
+			previous := c.output[p.ThreadID]
+			c.output[p.ThreadID] = turnOutput{id: p.Turn.ID, started: time.Now(), context: previous.context, window: previous.window}
 		case "turn/completed":
 			delete(c.turns, p.ThreadID)
 			c.completed[p.ThreadID] = p.Turn.ID
+			output := c.output[p.ThreadID]
+			if output.id == p.Turn.ID && !output.measured.IsZero() {
+				output.measured = time.Now()
+				c.output[p.ThreadID] = output
+			}
 		case "serverRequest/resolved":
 			delete(c.asks, string(p.RequestID))
 		}
-	case "item/started", "item/completed", "item/agentMessage/delta",
-		"turn/diff/updated", "turn/plan/updated", "account/updated",
+	case "thread/tokenUsage/updated":
+		c.recordOutput(msg.Params)
+		return
+	case "thread/reverted":
+		var p struct{ ThreadID string }
+		if json.Unmarshal(msg.Params, &p) == nil {
+			delete(c.output, p.ThreadID)
+		}
+	case "item/started", "item/completed", "item/agentMessage/delta", "item/plan/delta",
+		"turn/diff/updated", "turn/plan/updated", "account/updated", "account/rateLimits/updated",
 		"item/commandExecution/requestApproval",
 		"item/fileChange/requestApproval":
 	default:
@@ -223,6 +251,45 @@ func (c *codex) receive(msg rpcMessage) {
 		clear(c.log[:256])
 		c.log = c.log[256:]
 	}
+}
+
+// recordOutput runs with c.mu held. The first usage update establishes the
+// cumulative output count from before this turn.
+func (c *codex) recordOutput(params json.RawMessage) {
+	var p struct {
+		ThreadID, TurnID string
+		TokenUsage       struct {
+			Total, Last struct {
+				OutputTokens *int64
+				TotalTokens  int64
+			}
+			ModelContextWindow int64
+		}
+	}
+	if json.Unmarshal(params, &p) != nil || p.TokenUsage.Total.OutputTokens == nil || p.TokenUsage.Last.OutputTokens == nil {
+		return
+	}
+	output := c.output[p.ThreadID]
+	if output.started.IsZero() || output.id != p.TurnID || c.turns[p.ThreadID] != p.TurnID {
+		return
+	}
+	total, last := *p.TokenUsage.Total.OutputTokens, *p.TokenUsage.Last.OutputTokens
+	if total < last || last < 0 {
+		return
+	}
+	output.context = p.TokenUsage.Last.TotalTokens
+	output.window = p.TokenUsage.ModelContextWindow
+	if output.measured.IsZero() {
+		output.baseline = total - last
+	}
+	tokens := total - output.baseline
+	if tokens <= output.tokens {
+		c.output[p.ThreadID] = output
+		return
+	}
+	output.tokens = tokens
+	output.measured = time.Now()
+	c.output[p.ThreadID] = output
 }
 
 func (c *codex) events(after uint64) object {
@@ -242,9 +309,29 @@ func (c *codex) events(after uint64) object {
 	for thread, turn := range c.turns {
 		turns[thread] = turn
 	}
+	outputRates := make(map[string]float64)
+	contextUsage := make(map[string]object)
+	now := time.Now()
+	for thread, output := range c.output {
+		if output.window > 0 {
+			contextUsage[thread] = object{"tokens": output.context, "window": output.window}
+		}
+		if output.measured.IsZero() {
+			continue
+		}
+		end := output.measured
+		if turns[thread] == output.id {
+			end = now
+		}
+		if seconds := end.Sub(output.started).Seconds(); seconds > 0 {
+			outputRates[thread] = float64(output.tokens) / seconds
+		}
+	}
 	return object{"seq": c.seq, "events": events, "requests": asks, "turns": turns,
-		"login": c.login,
-		"reset": after > c.seq || len(c.log) > 0 && c.log[0].Seq > after+1}
+		"outputRates":  outputRates,
+		"contextUsage": contextUsage,
+		"login":        c.login,
+		"reset":        after > c.seq || len(c.log) > 0 && c.log[0].Seq > after+1}
 }
 
 func (c *codex) startLogin(ctx context.Context) (json.RawMessage, error) {
